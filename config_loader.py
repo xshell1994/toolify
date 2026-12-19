@@ -26,6 +26,14 @@ class UpstreamService(BaseModel):
     models: List[str] = Field(default_factory=list, description="List of supported models")
     description: str = Field(default="", description="Service description")
     is_default: bool = Field(default=False, description="Is default service")
+    prompt_template: Optional[str] = Field(default=None, description="Per-upstream function-calling prompt template override; falls back to the global features.prompt_template when unset")
+
+    @field_validator('prompt_template')
+    def validate_prompt_template(cls, v):
+        if v:
+            if "{tools_list}" not in v or "{trigger_signal}" not in v:
+                raise ValueError("upstream prompt_template must contain {tools_list} and {trigger_signal} placeholders")
+        return v
     
     @field_validator('base_url')
     def validate_base_url(cls, v):
@@ -69,6 +77,7 @@ class FeaturesConfig(BaseModel):
     enable_function_calling: bool = Field(default=True, description="Enable function calling")
     log_level: str = Field(default="INFO", description="Logging level: DEBUG, INFO, WARNING, ERROR, CRITICAL, or DISABLED")
     convert_developer_to_system: bool = Field(default=True, description="Convert developer role to system role")
+    strict_model_routing: bool = Field(default=True, description="If true, a model name that matches no configured upstream returns 404 instead of silently going to the default service")
     prompt_template: Optional[str] = Field(default=None, description="Custom prompt template for function calling")
     key_passthrough: bool = Field(default=False, description="If true, directly forward client-provided API key to upstream instead of using configured upstream key")
     model_passthrough: bool = Field(default=False, description="If true, forward all requests directly to the 'openai' upstream service, ignoring model-based routing")
@@ -76,6 +85,7 @@ class FeaturesConfig(BaseModel):
     # Function calling error retry configuration
     enable_fc_error_retry: bool = Field(default=False, description="Enable automatic retry when function call parsing fails")
     fc_error_retry_max_attempts: int = Field(default=3, ge=1, le=10, description="Maximum number of retry attempts for function call error correction")
+    fc_retry_fallback_models: List[str] = Field(default_factory=list, description="Models to switch to on later retry attempts (only those belonging to the same upstream are used)")
     fc_error_retry_prompt_template: Optional[str] = Field(default=None, description="Custom prompt template for function call error correction. Must contain {error_details} and {original_response} placeholders if provided.")
 
     @field_validator('log_level')
@@ -127,9 +137,11 @@ class AppConfig(BaseModel):
                 if not service.models or len(service.models) == 0:
                     raise ValueError(f"Service '{service.name}' must have at least one model when model_passthrough is disabled")
         
+        # 2026-11-24: zero default services is allowed. The default only ever
+        # mattered for silently routing unmatched model names, and that is now
+        # rejected (strict_model_routing); when a default is absent, an
+        # unmatched name simply 404s.
         default_services = [service for service in v if service.is_default]
-        if len(default_services) == 0:
-            raise ValueError('Must have at least one default upstream service (is_default: true)')
         if len(default_services) > 1:
             raise ValueError('Only one upstream service can be marked as default')
         
@@ -211,7 +223,8 @@ class ConfigLoader:
                 "base_url": service.base_url,
                 "api_key": service.api_key,
                 "description": service.description,
-                "is_default": service.is_default
+                "is_default": service.is_default,
+                "prompt_template": service.prompt_template
             }
             
             for model_entry in service.models:
@@ -236,9 +249,11 @@ class ConfigLoader:
                     "base_url": service.base_url,
                     "api_key": service.api_key,
                     "description": service.description,
-                    "is_default": service.is_default
+                    "is_default": service.is_default,
+                    "prompt_template": service.prompt_template
                 }
-        raise ValueError("No default service configured")
+        # 没有默认上游是合法配置（2026-11-24）：未知模型名走 404
+        return None
     
     def get_allowed_client_keys(self) -> Set[str]:
         """Get set of allowed client keys"""

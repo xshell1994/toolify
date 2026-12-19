@@ -1,0 +1,119 @@
+--- main.py.bak-before-upstream-split-20261127-103830	2026-11-27 10:29:59.326401385 +0800
++++ main.py	2026-11-27 10:38:54.751300995 +0800
+@@ -3654,7 +3654,8 @@
+ 
+             # 停摆兜一次（非流式）：带 tools 却只回计划散文、没有调用块时，同请求重发一次。
+             # 用尽仍按原文本返回，不吞错、不改语义。
+-            if _response_is_fc_stall(response_json, body.tools):
++            if _response_is_fc_stall(response_json, body.tools,
++                                     wide=bool(upstream.get("prompt_template"))):
+                 logger.warning(
+                     "🔁 fc_stall_retry: tools=%s finish=stop tool_calls=0 no call block in text; "
+                     "re-sending the same request once",
+@@ -3665,7 +3666,8 @@
+                 )
+                 upstream_response.raise_for_status()
+                 retry_json: Dict[str, Any] = upstream_response.json()
+-                if _response_is_fc_stall(retry_json, body.tools):
++                if _response_is_fc_stall(retry_json, body.tools,
++                                         wide=bool(upstream.get("prompt_template"))):
+                     logger.warning(
+                         "🔁 fc_stall_retry_miss: retry also returned plain text; keeping the original reply"
+                     )
+@@ -3909,6 +3911,7 @@
+                 request_body_dict["messages"],
+                 tools=body.tools or [],
+                 fallbacks=_fc_fallback_models(upstream),
++                stall_wide=bool(upstream.get("prompt_template")),
+             ):
+                 # Check if this is the [DONE] marker
+                 if chunk.startswith(b"data: "):
+@@ -4090,12 +4093,52 @@
+     return False
+ 
+ 
+-def _is_fc_stall_text(text: str, tool_names: List[str]) -> bool:
++# 2026-11-27 上游分流（阶段 2）：带 prompt_template 的上游（spark）走宽判定。
++# 实测 14/14 个失败轮都是「宣称环境里没有这个工具，于是直接口算」：既没有
++# 「我先/接下来」的意图词，也没有调用块，收窄四闸认不出，等于永远不重发。
++# 宽判定保留完成信号闸（收尾总结不算停摆），额外接受「否认词 + 工具名」这一形态；
++# 原生 function-calling 上游继续走四闸。
++_FC_STALL_DENIAL_ZH = (
++    "没有可用的", "没有这个工具", "没有该工具", "工具不存在", "没有工具", "缺少工具",
++    "未提供", "不提供", "并未提供", "只提供",
++    "无法调用", "无法发起", "无法使用", "不可用", "不具备", "不支持",
++)
++_FC_STALL_DENIAL_EN = re.compile(
++    r"\bno\s+(?:such\s+|available\s+)?tools?\b"
++    r"|\b(?:do\s+not|don'?t|does\s+not)\s+have\b"
++    r"|\b(?:cannot|can'?t|unable\s+to)\s+(?:call|use|invoke)\b"
++    r"|\btools?\s+(?:is\s+|are\s+)?(?:not\s+available|missing|absent|unavailable)\b",
++    re.I,
++)
++
++
++def _is_fc_stall_text_wide(text: str, tool_names: List[str]) -> bool:
++    """spark 这类上游的宽判定：意图词或否认词 + 工具名独立成词即算停摆。"""
++    if not text:
++        return False
++    if ("<function_calls>" in text or "<function_call>" in text
++            or "<args_json>" in text or GLOBAL_TRIGGER_SIGNAL in text):
++        return False
++    if _FC_STALL_DONE_RE.search(text):
++        return False
++    if "function_calls" in text.lower():
++        return True
++    if not _tool_name_mentioned(text, tool_names):
++        return False
++    if _FC_STALL_FUTURE_RE.search(text) or _tool_invoked_imperatively(text, tool_names):
++        return True
++    return any(v in text for v in _FC_STALL_DENIAL_ZH) or bool(_FC_STALL_DENIAL_EN.search(text))
++
++
++def _is_fc_stall_text(text: str, tool_names: List[str], wide: bool = False) -> bool:
+     """文本里没有调用块、却在明说「要调用工具」——只有这种文本算停摆。
+ 
+     四道闸按顺序卡：含调用块不算 → 有完成信号不算（模型在收尾）→
+     提到 function_calls 却没产出才算 → 否则要求未来时意图 + 非过去式 + 工具名独立成词。
++    带 prompt_template 的上游（wide=True）改走宽判定，见 _is_fc_stall_text_wide。
+     """
++    if wide:
++        return _is_fc_stall_text_wide(text, tool_names)
+     if not text:
+         return False
+     if ("<function_calls>" in text or "<function_call>" in text
+@@ -4112,7 +4155,8 @@
+     return _tool_name_mentioned(text, tool_names)
+ 
+ 
+-def _response_is_fc_stall(response_json: Dict[str, Any], tools: Optional[List[Any]]) -> bool:
++def _response_is_fc_stall(response_json: Dict[str, Any], tools: Optional[List[Any]],
++                          wide: bool = False) -> bool:
+     """四条件：带 tools + finish_reason=stop + tool_calls 空 + 文本是调用意图。"""
+     if not tools:
+         return False
+@@ -4128,7 +4172,7 @@
+     if (choice.get("finish_reason") or "stop") != "stop":
+         return False
+     text = (message.get("content") or "") + "\n" + (message.get("reasoning_content") or "")
+-    return _is_fc_stall_text(text, _declared_tool_names(tools))
++    return _is_fc_stall_text(text, _declared_tool_names(tools), wide=wide)
+ 
+ 
+ async def _attempt_streaming_fc_retry(
+@@ -4247,6 +4291,7 @@
+     original_messages: Optional[List[Dict[str, Any]]] = None,
+     tools: Optional[List["Tool"]] = None,
+     fallbacks: Optional[List[str]] = None,
++    stall_wide: bool = False,
+ ):
+     """
+     Enhanced streaming proxy, supports dynamic trigger signals, avoids misjudgment within think tags
+@@ -4663,6 +4708,7 @@
+                 # detector.content_buffer 只有未转发的尾巴，判定必须用整段已转发正文
+                 forwarded_text + "\n" + reasoning_buffer,
+                 _declared_tool_names(tools),
++                wide=stall_wide,
+             )):
+         logger.warning(
+             "🔁 fc_stall_retry(stream): state=detecting finish=stop tool_calls=0 text_len=%s; "

@@ -1,0 +1,205 @@
+--- main.py.bak-before-fc-stall-retry-20261127-1010	2026-11-27 10:06:51.715933771 +0800
++++ main.py	2026-11-27 10:29:59.326401385 +0800
+@@ -3651,6 +3651,26 @@
+             )
+             upstream_response.raise_for_status()
+             response_json: Dict[str, Any] = upstream_response.json()
++
++            # 停摆兜一次（非流式）：带 tools 却只回计划散文、没有调用块时，同请求重发一次。
++            # 用尽仍按原文本返回，不吞错、不改语义。
++            if _response_is_fc_stall(response_json, body.tools):
++                logger.warning(
++                    "🔁 fc_stall_retry: tools=%s finish=stop tool_calls=0 no call block in text; "
++                    "re-sending the same request once",
++                    len(body.tools or []),
++                )
++                upstream_response = await _post_upstream_with_retry(
++                    upstream_url, request_body_dict, headers, app_config.server.timeout
++                )
++                upstream_response.raise_for_status()
++                retry_json: Dict[str, Any] = upstream_response.json()
++                if _response_is_fc_stall(retry_json, body.tools):
++                    logger.warning(
++                        "🔁 fc_stall_retry_miss: retry also returned plain text; keeping the original reply"
++                    )
++                else:
++                    response_json = retry_json
+             logger.debug(f"🔧 Upstream response status code: {upstream_response.status_code}")
+             
+             # Count output tokens and handle usage
+@@ -4014,6 +4034,103 @@
+             media_type="text/event-stream"
+         )
+ 
++# ---- 停摆（fc_stall）窄重试 --------------------------------------------------
++# 现象：客户端带了 tools，模型却只写「我先把这两步合到一个 function_calls 块里」
++# 这类计划散文，没有任何调用块。HTTP 200、tool_calls 为空，客户端当作回答结束，
++# 任务没干完却退出。这里只兜这一种形态，四条判定同时成立才重发，且最多一次。
++# 收窄（2026-11-27 10:15）：首版把「工具名子串 + 泛意图」当触发条件，
++# 结果把收尾总结（里面写着 stats.py、edited）也算成停摆，5 次复跑 6 触发 6 误报。
++# 现在要求：完成信号直接排除、要有未来时意图、出现过去式不算、工具名按词边界且
++# 不算路径/文件名里的出现。实测 6 条误报样本全部压到 False，run3 真停摆仍触发。
++_FC_STALL_DONE_RE = re.compile(
++    r"test passed|tests? pass|PASS:|all .{0,24}pass|task is complete|task is done|"
++    r"final answer|已完成|任务完成|结果如上|全部通过", re.I)
++_FC_STALL_FUTURE_RE = re.compile(
++    r"\b(?:let me|let'?s|i'?ll|i will|we'?ll|will|next i|now i|going to|plan to|should)\b"
++    r"|现在调用|接下来|让我|我来|应该调用|要调用", re.I)
++_FC_STALL_PAST_RE = re.compile(
++    r"\b(?:was|were|already|had|did|done|succeeded|failed)\b|已|刚刚|刚才", re.I)
++
++
++def _declared_tool_names(tools: Optional[List[Any]]) -> List[str]:
++    """tools 既可能是 pydantic Tool，也可能是 dict；两种都取到 name。"""
++    names: List[str] = []
++    for tool in tools or []:
++        fn = getattr(tool, "function", None)
++        if fn is not None:
++            name = getattr(fn, "name", "") or ""
++        elif isinstance(tool, dict):
++            name = (tool.get("function") or {}).get("name") or ""
++        else:
++            name = ""
++        if name:
++            names.append(name)
++    return names
++
++
++def _tool_name_mentioned(text: str, tool_names: List[str]) -> bool:
++    """工具名必须独立成词：stats.py、edit_foo.py、src/edit 这类路径/文件名不算。"""
++    for name in tool_names:
++        if not name:
++            continue
++        if re.search(r"(?<![\w./\\:-])%s(?![\w./\\:-])" % re.escape(name), text):
++            return True
++    return False
++
++
++def _tool_invoked_imperatively(text: str, tool_names: List[str]) -> bool:
++    """「运行/执行/调用 + 工具名」的祈使式也算调用意图（run bash、调用 edit）。"""
++    for name in tool_names:
++        if not name:
++            continue
++        if re.search(
++            r"(?:\b(?:run|call|invoke|execute|use)\b|运行|执行|调用)\s+(?:the\s+|a\s+)?%s"
++            r"(?![\w./\\:-])" % re.escape(name), text, re.I):
++            return True
++    return False
++
++
++def _is_fc_stall_text(text: str, tool_names: List[str]) -> bool:
++    """文本里没有调用块、却在明说「要调用工具」——只有这种文本算停摆。
++
++    四道闸按顺序卡：含调用块不算 → 有完成信号不算（模型在收尾）→
++    提到 function_calls 却没产出才算 → 否则要求未来时意图 + 非过去式 + 工具名独立成词。
++    """
++    if not text:
++        return False
++    if ("<function_calls>" in text or "<function_call>" in text
++            or "<args_json>" in text or GLOBAL_TRIGGER_SIGNAL in text):
++        return False
++    if _FC_STALL_DONE_RE.search(text):
++        return False
++    if "function_calls" in text.lower():
++        return True
++    if not (_FC_STALL_FUTURE_RE.search(text) or _tool_invoked_imperatively(text, tool_names)):
++        return False
++    if _FC_STALL_PAST_RE.search(text):
++        return False
++    return _tool_name_mentioned(text, tool_names)
++
++
++def _response_is_fc_stall(response_json: Dict[str, Any], tools: Optional[List[Any]]) -> bool:
++    """四条件：带 tools + finish_reason=stop + tool_calls 空 + 文本是调用意图。"""
++    if not tools:
++        return False
++    try:
++        choice = response_json["choices"][0]
++    except (KeyError, IndexError, TypeError):
++        return False
++    if not isinstance(choice, dict):
++        return False
++    message = choice.get("message") or {}
++    if message.get("tool_calls"):
++        return False
++    if (choice.get("finish_reason") or "stop") != "stop":
++        return False
++    text = (message.get("content") or "") + "\n" + (message.get("reasoning_content") or "")
++    return _is_fc_stall_text(text, _declared_tool_names(tools))
++
++
+ async def _attempt_streaming_fc_retry(
+     original_content: str,
+     trigger_signal: str,
+@@ -4176,6 +4293,7 @@
+     stream_id = None
+     pending_finish_reason = None
+     reasoning_buffer = ""
++    forwarded_text = ""
+     rsn_filter = _ReasoningMarkerFilter()
+ 
+     def _ensure_stream_id(chunk_json: Optional[Dict[str, Any]] = None) -> str:
+@@ -4391,6 +4509,7 @@
+                             yield f"data: {json.dumps(reasoning_chunk)}\n\n".encode('utf-8')
+                         
+                         if delta_content:
++                            forwarded_text += delta_content
+                             is_detected, content_to_yield = detector.process_chunk(delta_content)
+                             
+                             if content_to_yield:
+@@ -4437,6 +4556,7 @@
+         stream_id = None
+         pending_finish_reason = None
+         reasoning_buffer = ""
++        forwarded_text = ""
+         rsn_filter = _ReasoningMarkerFilter()
+         continue
+ 
+@@ -4534,6 +4654,47 @@
+         }
+         yield f"data: {json.dumps(final_yield_chunk)}\n\n".encode('utf-8')
+     
++    # 停摆兜一次（流式）：检测器从头到尾没认到调用块、只流出了计划散文时，
++    # 用同一份请求（stream=False）重发一次；救回来就补发 tool_calls，救不回来照常 stop。
++    if (detector.state == "detecting"
++            and (pending_finish_reason or "stop") == "stop"
++            and tools
++            and _is_fc_stall_text(
++                # detector.content_buffer 只有未转发的尾巴，判定必须用整段已转发正文
++                forwarded_text + "\n" + reasoning_buffer,
++                _declared_tool_names(tools),
++            )):
++        logger.warning(
++            "🔁 fc_stall_retry(stream): state=detecting finish=stop tool_calls=0 text_len=%s; "
++            "re-sending the same request once",
++            len(forwarded_text),
++        )
++        try:
++            _stall_body = dict(body)  # 本函数的请求体叫 body（流式分支作用域）
++            _stall_body["stream"] = False
++            _stall_resp = await _post_upstream_with_retry(
++                url, _stall_body, headers, app_config.server.timeout
++            )
++            _stall_resp.raise_for_status()
++            _stall_json = _stall_resp.json()
++            _stall_msg = (_stall_json.get("choices") or [{}])[0].get("message") or {}
++            _stall_text = (_stall_msg.get("content") or "") + "\n" + (_stall_msg.get("reasoning_content") or "")
++            _stall_parsed = parse_function_calls_xml(_stall_text, trigger_signal)
++            if _stall_parsed and not validate_parsed_tools(_stall_parsed, tools or []):
++                logger.info("✅ fc_stall_retry(stream) recovered %s tool calls", len(_stall_parsed))
++                for sse in _build_tool_call_sse_chunks(
++                        _stall_parsed, model, _strip_fc_from_reasoning(_stall_text, trigger_signal)):
++                    yield sse.encode("utf-8")
++                return
++            logger.warning(
++                "🔁 fc_stall_retry_miss(stream): retry produced no call block; emitting the original text"
++            )
++        except Exception as _stall_exc:
++            logger.warning(
++                "🔁 fc_stall_retry_failed(stream): %s: %s; emitting the original text",
++                type(_stall_exc).__name__, _stall_exc,
++            )
++
+     stop_chunk = {
+         "id": _ensure_stream_id(),
+         "object": "chat.completion.chunk",

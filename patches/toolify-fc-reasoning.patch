@@ -1,0 +1,60 @@
+--- main.py.bak-before-reasoning-fc-20261127-0830	2026-11-27 08:20:06.705881651 +0800
++++ main.py	2026-11-27 08:20:06.706829653 +0800
+@@ -3610,10 +3610,19 @@
+             
+             if has_function_call:
+                 content = response_json["choices"][0]["message"]["content"]
++
++                # bailian 上游（qwen4-max）会把整个调用块写进 reasoning_content，
++                # content 只剩一句旁白；检测面必须把 reasoning 一起纳入，
++                # 否则 HTTP 200 但 tool_calls 永远为 0。
++                detect_text = content
++                _msg0 = response_json["choices"][0]["message"]
++                _reasoning = _msg0.get("reasoning_content") or ""
++                if _reasoning and "<function_calls>" in _reasoning:
++                    detect_text = (content or "") + "\n" + _reasoning
+                 logger.debug(f"🔧 Complete response content: {repr(content)}")
+                 
+                 parsed_tools = await attempt_fc_parse_with_retry(
+-                    content=content,
++                    content=detect_text,
+                     trigger_signal=GLOBAL_TRIGGER_SIGNAL,
+                     messages=request_body_dict["messages"],
+                     upstream_url=upstream_url,
+@@ -4055,6 +4064,7 @@
+     detector = StreamingFunctionCallDetector(trigger_signal, allow_bare_fc=has_fc)
+     stream_id = None
+     pending_finish_reason = None
++    reasoning_buffer = ""
+ 
+     def _ensure_stream_id(chunk_json: Optional[Dict[str, Any]] = None) -> str:
+         nonlocal stream_id
+@@ -4253,6 +4263,7 @@
+                                 "choices": [{"index": 0, "delta": {"reasoning_content": delta_reasoning}}]
+                             }
+                             yield f"data: {json.dumps(reasoning_chunk)}\n\n".encode('utf-8')
++                            reasoning_buffer += delta_reasoning
+                         
+                         if delta_content:
+                             is_detected, content_to_yield = detector.process_chunk(delta_content)
+@@ -4300,8 +4311,20 @@
+         detector = StreamingFunctionCallDetector(trigger_signal, allow_bare_fc=has_fc)
+         stream_id = None
+         pending_finish_reason = None
++        reasoning_buffer = ""
+         continue
+ 
++    # bailian 上游把调用块写进 reasoning_content：流式里 reasoning 只转发、从不进
++    # 检测器，所以流结束时用「content + reasoning」补一次解析，命中就补发 tool_calls。
++    if detector.state != "tool_parsing" and reasoning_buffer and "<function_calls>" in reasoning_buffer:
++        _parsed_r = parse_function_calls_xml(
++            (detector.content_buffer or "") + "\n" + reasoning_buffer, trigger_signal)
++        if _parsed_r and not validate_parsed_tools(_parsed_r, tools or []):
++            logger.info("🔧 Stream: tool call recovered from reasoning_content")
++            for sse in _build_tool_call_sse_chunks(_parsed_r, model, reasoning_buffer):
++                yield sse.encode("utf-8")
++            return
++
+     if detector.state == "tool_parsing":
+         logger.debug(f"🔧 Stream ended, starting to parse tool call XML...")
+         parsed_tools = detector.finalize()
