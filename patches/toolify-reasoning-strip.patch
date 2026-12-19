@@ -1,0 +1,148 @@
+--- main.py.bak-before-reasoning-strip-20261127-0845	2026-11-27 08:33:35.510246505 +0800
++++ main.py	2026-11-27 08:33:35.510492454 +0800
+@@ -1858,6 +1858,76 @@
+     return cleaned
+ 
+ 
++def _strip_fc_from_reasoning(text: str, trigger_signal: str | None = None) -> str:
++    """剥掉 reasoning_content 里的工具调用标记块，块外正文一字不改。
++
++    与 content 的兜底不同：这里剥空就返回空串，不塞 _FC_LEAK_NOTICE ——
++    reasoning 为空是正常形态，塞提示语反而改了语义。
++    """
++    if not text or not _has_fc_leak(text, trigger_signal):
++        return text
++    cleaned = _sanitize_fc_leak(text, trigger_signal)
++    return "" if cleaned == _FC_LEAK_NOTICE else cleaned
++
++
++_RSN_TRIGGER_RE = re.compile(r"<Function_[A-Za-z0-9]*_Start/>")
++_RSN_OPEN_RE = re.compile(r"<function_calls\s*>", re.I)
++_RSN_CLOSE_RE = re.compile(r"</function_calls\s*>", re.I)
++
++
++class _ReasoningMarkerFilter:
++    """流式 reasoning_content 的裸标记过滤。
++
++    逐帧转发时不能整段缓冲，所以只做两件事：
++      1. 未闭合标签的尾巴先 hold 住，等下一帧补全再判定；
++      2. 认到标记块起点后静默到 </function_calls>，块外正文照常逐帧吐出。
++    """
++
++    def __init__(self):
++        self.buf = ""
++        self.in_block = False
++
++    def feed(self, delta: str) -> str:
++        if not delta:
++            return ""
++        self.buf += delta
++        out = []
++        while True:
++            if self.in_block:
++                m = _RSN_CLOSE_RE.search(self.buf)
++                if not m:
++                    if len(self.buf) > 20000:      # 兜底：别无限攒内存
++                        self.buf = ""
++                    return "".join(out)
++                self.buf = self.buf[m.end():]
++                self.in_block = False
++                continue
++            cands = [m for m in (_RSN_TRIGGER_RE.search(self.buf), _RSN_OPEN_RE.search(self.buf)) if m]
++            if cands:
++                m = min(cands, key=lambda x: x.start())
++                out.append(self.buf[:m.start()])
++                self.buf = self.buf[m.start():]
++                self.in_block = True
++                continue
++            cut = self._partial_tag_start(self.buf)
++            out.append(self.buf[:cut])
++            self.buf = self.buf[cut:]
++            return "".join(out)
++
++    @staticmethod
++    def _partial_tag_start(s: str) -> int:
++        i = s.rfind("<")
++        if i == -1:
++            return len(s)
++        tail = s[i:]
++        return i if (">" not in tail and len(tail) < 64) else len(s)
++
++    def flush(self) -> str:
++        out = "" if self.in_block else self.buf
++        self.buf = ""
++        return out
++
++
+ class StreamingFunctionCallDetector:
+     """Enhanced streaming function call detector, supports dynamic trigger signals, avoids misjudgment within <think> tags
+ 
+@@ -3712,6 +3782,10 @@
+             else:
+                 logger.debug(f"🔧 No function calls detected or conversion conditions not met")
+             
++            _final_msg = response_json.get("choices", [{}])[0].get("message") or {}
++            _rsn = _final_msg.get("reasoning_content")
++            if _rsn:
++                _final_msg["reasoning_content"] = _strip_fc_from_reasoning(_rsn, GLOBAL_TRIGGER_SIGNAL)
+             return JSONResponse(content=response_json)
+ 
+         except httpx.HTTPStatusError as e:
+@@ -4084,6 +4158,7 @@
+     stream_id = None
+     pending_finish_reason = None
+     reasoning_buffer = ""
++    rsn_filter = _ReasoningMarkerFilter()
+ 
+     def _ensure_stream_id(chunk_json: Optional[Dict[str, Any]] = None) -> str:
+         nonlocal stream_id
+@@ -4284,6 +4359,10 @@
+                         
+                         # Forward reasoning_content directly (it's not part of function call detection)
+                         if delta_reasoning:
++                            reasoning_buffer += delta_reasoning
++                            # 裸标记不属于客户端可见文本：标记块静默，块外正文照常转发
++                            delta_reasoning = rsn_filter.feed(delta_reasoning)
++                        if delta_reasoning:
+                             reasoning_chunk = {
+                                 "id": _ensure_stream_id(chunk_json),
+                                 "object": "chat.completion.chunk",
+@@ -4292,7 +4371,6 @@
+                                 "choices": [{"index": 0, "delta": {"reasoning_content": delta_reasoning}}]
+                             }
+                             yield f"data: {json.dumps(reasoning_chunk)}\n\n".encode('utf-8')
+-                            reasoning_buffer += delta_reasoning
+                         
+                         if delta_content:
+                             is_detected, content_to_yield = detector.process_chunk(delta_content)
+@@ -4341,8 +4419,20 @@
+         stream_id = None
+         pending_finish_reason = None
+         reasoning_buffer = ""
++        rsn_filter = _ReasoningMarkerFilter()
+         continue
+ 
++    _rsn_tail = rsn_filter.flush()
++    if _rsn_tail:
++        _tail_chunk = {
++            "id": _ensure_stream_id(),
++            "object": "chat.completion.chunk",
++            "created": int(time.time()),
++            "model": model,
++            "choices": [{"index": 0, "delta": {"reasoning_content": _rsn_tail}}],
++        }
++        yield f"data: {json.dumps(_tail_chunk)}\n\n".encode("utf-8")
++
+     # bailian 上游把调用块写进 reasoning_content：流式里 reasoning 只转发、从不进
+     # 检测器，所以流结束时用「content + reasoning」补一次解析，命中就补发 tool_calls。
+     if detector.state != "tool_parsing" and reasoning_buffer and "<function_calls>" in reasoning_buffer:
+@@ -4350,7 +4440,8 @@
+             (detector.content_buffer or "") + "\n" + reasoning_buffer, trigger_signal)
+         if _parsed_r and not validate_parsed_tools(_parsed_r, tools or []):
+             logger.info("🔧 Stream: tool call recovered from reasoning_content")
+-            for sse in _build_tool_call_sse_chunks(_parsed_r, model, reasoning_buffer):
++            for sse in _build_tool_call_sse_chunks(
++                _parsed_r, model, _strip_fc_from_reasoning(reasoning_buffer, trigger_signal)):
+                 yield sse.encode("utf-8")
+             return
+ 

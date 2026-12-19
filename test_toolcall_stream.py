@@ -4,8 +4,13 @@
 验证 SSE 流中 tool_calls 增量的组装是否正确（多数 Agent 客户端走流式）。
 """
 import json
+import os
 import sys
 import time
+
+# shell 的 no_proxy 里带 "[::1]" 会让 httpx 构造 client 时解析炸，本地网关不用代理
+for _k in [k for k in os.environ if "PROXY" in k.upper()]:
+    os.environ.pop(_k, None)
 
 import httpx
 

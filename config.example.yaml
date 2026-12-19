@@ -17,6 +17,8 @@ upstream_services:
     api_key: "your-openai-api-key-here"
     description: "OpenAI Official Service"
     is_default: true
+    # prompt_template: |   # Optional per-upstream override; must contain {tools_list} and {trigger_signal}
+    #   ...
     models:
       - "gpt-3.5-turbo"
       - "gpt-3.5-turbo-16k"
@@ -49,6 +51,7 @@ features:
   enable_function_calling: true  # Enable function calling feature
   log_level: "INFO"              # Logging level: DEBUG, INFO, WARNING, ERROR, CRITICAL, or DISABLED
   convert_developer_to_system: true  # Whether to convert the developer role to the system role
+  strict_model_routing: true          # Unknown model names return 404 instead of silently using the default service
   key_passthrough: false          # If true, directly forward client-provided API key to upstream instead of using configured upstream key
   model_passthrough: false         # If true, forward all requests directly to the 'openai' upstream service, ignoring model-based routing
   
@@ -70,6 +73,7 @@ features:
   # the system will send the error details back to the model and ask it to retry.
   enable_fc_error_retry: false       # Enable automatic retry for function call parsing errors (default: false)
   fc_error_retry_max_attempts: 3     # Maximum retry attempts (1-10, default: 3)
+  fc_retry_fallback_models: []       # Models on the same upstream to switch to on later retry attempts
   
   # Custom error retry prompt template (optional). If not provided, the default prompt will be used.
   # Must contain {error_details} and {original_response} placeholders.
@@ -95,8 +99,9 @@ features:
 #
 # 2. Routing matching rules:
 #    - The system will exactly match the corresponding service based on the model name in the request
-#    - If the model name is not in the models list of any service, the service with is_default set to true will be used
-#    - There must be one and only one service marked as is_default: true
+#    - If the model name is not in the models list of any service, strict_model_routing (default: true)
+#      returns 404; set it to false to fall back to the service with is_default set to true
+#    - At most one service may be marked as is_default: true (zero is allowed)
 #
 # 3. Client authentication:
 #    - allowed_keys: List of client API keys allowed to access this middleware

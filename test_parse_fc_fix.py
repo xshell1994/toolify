@@ -1,36 +1,24 @@
 import re as _re
 import json
 import logging
+import os
 from typing import Dict, List, Any, Optional
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("t")
 
-import os
-src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'main.py')).read()
+# shell 的 no_proxy 里带 "[::1]" 会让 httpx 的 URLPattern 解析炸
+# （InvalidURL: Invalid port ':1]'），import main 在构造 http_client 时就挂。
+# 其它测试早就这么清了；这里补上，测的是本地网关，不需要代理。
+for _k in [k for k in os.environ if "PROXY" in k.upper()]:
+    os.environ.pop(_k, None)
 
-ns = {'re': _re, 'json': json, 'logging': logging,
-      'Dict': Dict, 'List': List, 'Any': Any, 'Optional': Optional, 'logger': logger}
+# 2026-11-26 修正：过去用正则从 main.py 抽函数源码再 exec，main.py 一演进
+# （新增 kimi/claude 方言）就漏注入常量与依赖，测试自己先炸。
+# 改成直接 import 模块，测的就是线上真正跑的那份实现。
+import main as _main
 
-# 注入模块级 DSML 常量（逐行抓取，避免连带执行其它定义）
-for _c in ('_DSML_BAR', '_DSML_TOKEN', '_DSML_END_RE'):
-    _m = _re.search(rf"^{_c} = .*$", src, _re.M)
-    if _m:
-        exec(_m.group(0), ns)
-
-def grab(name):
-    m = _re.search(rf"^def {name}\(.*?(?=^def |^class |^@|^[A-Za-z_]+ = )", src, _re.S | _re.M)
-    return m.group(0) if m else None
-
-for fn in ['remove_think_blocks', '_extract_dsml_json_object', '_convert_dsml_to_function_calls',
-           '_coerce_dsml_value', 'parse_function_calls_xml']:
-    code = grab(fn)
-    if code is None:
-        print("MISSING", fn)
-        raise SystemExit(1)
-    exec(code, ns)
-
-parse = ns['parse_function_calls_xml']
+parse = _main.parse_function_calls_xml
 T = "<Function_AB12_Start/>"
 
 def show(title, content, trigger=T):

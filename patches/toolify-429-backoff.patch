@@ -1,0 +1,54 @@
+--- main.py.bak-before-429-backoff-20261127-0840	2026-11-27 08:23:33.544008257 +0800
++++ main.py	2026-11-27 08:23:33.544192386 +0800
+@@ -3202,6 +3202,15 @@
+     base_delay = getattr(app_config.server, "upstream_retry_base_delay", 0.5)
+     return base_delay * (2 ** attempt)
+ 
++def _rate_limit_delay(attempt: int) -> float:
++    """上游 429 的退避间隔（秒）。
++
++    bailian-gateway-v4 侧身份额度打满时自己会换身份再试一次，仍失败才回 429；
++    keeper 每 1.5s 巡检补池，退避给足两轮巡检时间，让网关有机会先换上新身份，
++    而不是把 429 直接透传给客户端。最终仍 429 时照旧原样透传，不吞成成功。
++    """
++    return min(6.0, 2.0 * (2 ** attempt))
++
+ async def _post_upstream_with_retry(url: str, json_body: dict, headers: Dict[str, str], timeout: int) -> httpx.Response:
+     """POST to upstream with automatic retry on connection errors and timeouts."""
+     max_attempts = _get_upstream_retry_attempts()
+@@ -3211,7 +3220,17 @@
+     last_error: Optional[Exception] = None
+     for attempt in range(max_attempts):
+         try:
+-            return await http_client.post(url, json=json_body, headers=headers, timeout=timeout)
++            resp = await http_client.post(url, json=json_body, headers=headers, timeout=timeout)
++            if resp.status_code == 429 and attempt < max_attempts - 1:
++                delay = _rate_limit_delay(attempt)
++                logger.warning(
++                    "⚠️ Upstream 429; backing off %.1fs before retry (%s/%s): %s",
++                    delay, attempt + 2, max_attempts, resp.text[:200],
++                )
++                await resp.aclose()
++                await asyncio.sleep(delay)
++                continue
++            return resp
+         except Exception as exc:
+             last_error = exc
+             if not _is_retriable_upstream_error(exc) or attempt >= max_attempts - 1:
+@@ -4115,6 +4134,16 @@
+     for attempt in range(max_attempts):
+       try:
+         async with http_client.stream("POST", url, json=body, headers=headers, timeout=app_config.server.timeout) as response:
++            if response.status_code == 429 and attempt < max_attempts - 1:
++                error_content = await response.aread()
++                delay = _rate_limit_delay(attempt)
++                logger.warning(
++                    "⚠️ Upstream stream 429; backing off %.1fs before retry (%s/%s): %s",
++                    delay, attempt + 2, max_attempts,
++                    error_content.decode("utf-8", errors="ignore")[:200],
++                )
++                await asyncio.sleep(delay)
++                continue
+             if response.status_code != 200:
+                 error_content = await response.aread()
+                 logger.error(f"❌ Upstream service stream response error: status_code={response.status_code}")

@@ -1,0 +1,143 @@
+--- main.py.bak-before-stall-widen-20261127-1030	2026-11-27 10:10:16.699214127 +0800
++++ main.py	2026-11-27 10:26:54.189349423 +0800
+@@ -3652,25 +3652,36 @@
+             upstream_response.raise_for_status()
+             response_json: Dict[str, Any] = upstream_response.json()
+ 
+-            # 停摆兜一次（非流式）：带 tools 却只回计划散文、没有调用块时，同请求重发一次。
+-            # 用尽仍按原文本返回，不吞错、不改语义。
++            # 停摆兜一次（非流式）：带 tools 却只回散文/口算、没有调用块时，带纠错提示重发一次。
++            # 重发任何失败（异常、仍无调用、调用不可用）都保留原来那份 200 原文：
++            # 绝不能把一个有效回答换成 502，也不能换成解析失败的兜底提示。
+             if _response_is_fc_stall(response_json, body.tools):
+                 logger.warning(
+                     "🔁 fc_stall_retry: tools=%s finish=stop tool_calls=0 no call block in text; "
+-                    "re-sending the same request once",
++                    "re-sending once with a correction prompt",
+                     len(body.tools or []),
+                 )
+-                upstream_response = await _post_upstream_with_retry(
+-                    upstream_url, request_body_dict, headers, app_config.server.timeout
+-                )
+-                upstream_response.raise_for_status()
+-                retry_json: Dict[str, Any] = upstream_response.json()
+-                if _response_is_fc_stall(retry_json, body.tools):
++                try:
++                    retry_resp = await _post_upstream_with_retry(
++                        upstream_url, _fc_stall_retry_body(request_body_dict), headers,
++                        app_config.server.timeout,
++                    )
++                    retry_resp.raise_for_status()
++                    retry_json: Dict[str, Any] = retry_resp.json()
++                    retry_calls = _fc_stall_tool_calls(retry_json, body.tools)
++                    if retry_calls:
++                        logger.info("✅ fc_stall_retry recovered %s tool calls", len(retry_calls))
++                        response_json = retry_json
++                    else:
++                        logger.warning(
++                            "🔁 fc_stall_retry_miss: retry produced no usable tool call; "
++                            "keeping the original reply"
++                        )
++                except Exception as _stall_exc:
+                     logger.warning(
+-                        "🔁 fc_stall_retry_miss: retry also returned plain text; keeping the original reply"
++                        "🔁 fc_stall_retry_failed: %s: %s; keeping the original reply",
++                        type(_stall_exc).__name__, _stall_exc,
+                     )
+-                else:
+-                    response_json = retry_json
+             logger.debug(f"🔧 Upstream response status code: {upstream_response.status_code}")
+             
+             # Count output tokens and handle usage
+@@ -4042,6 +4053,21 @@
+     r"\b(?:let'?s|let me|i'?ll|i will|i should|we should|we can|should|then run|"
+     r"now run|next step|going to|plan to|batch them|execute (?:it|them))\b", re.I)
+ _FC_STALL_INTENT_ZH = ("我先", "我来", "接下来", "然后运行", "应该调用", "执行工具", "调用工具")
++# 2026-11-27 放宽：实测 14/14 个失败轮都是「宣称环境里没有这个工具，于是直接口算」。
++# 这类文本里既没有「我先/接下来」的意图词，也没有调用块，旧判定认不出，等于永远不重发。
++# 口头否认工具存在本身就是停摆证据，所以只要正文点了某个已声明工具的名字，再加上否认词即算。
++_FC_STALL_DENIAL_ZH = (
++    "没有可用的", "没有这个工具", "没有该工具", "工具不存在", "没有工具", "缺少工具",
++    "未提供", "不提供", "并未提供", "只提供",
++    "没有", "无", "无法调用", "无法发起", "无法使用", "不可用", "不具备", "不支持",
++)
++_FC_STALL_DENIAL_EN = re.compile(
++    r"\bno\s+(?:such\s+|available\s+)?tools?\b"
++    r"|\b(?:do\s+not|don'?t|does\s+not)\s+have\b"
++    r"|\b(?:cannot|can'?t|unable\s+to)\s+(?:call|use|invoke)\b"
++    r"|\btools?\s+(?:is\s+|are\s+)?(?:not\s+available|missing|absent|unavailable)\b",
++    re.I,
++)
+ 
+ 
+ def _declared_tool_names(tools: Optional[List[Any]]) -> List[str]:
+@@ -4069,9 +4095,57 @@
+         return False
+     if "function_calls" in text.lower():
+         return True
+-    if not (_FC_STALL_INTENT_EN.search(text) or any(v in text for v in _FC_STALL_INTENT_ZH)):
++    has_tool_name = any(
++        re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), text, re.I)
++        for n in tool_names
++    )
++    if not has_tool_name:
+         return False
+-    return any(re.search(r"\b%s\b" % re.escape(n), text, re.I) for n in tool_names)
++    if _FC_STALL_INTENT_EN.search(text) or any(v in text for v in _FC_STALL_INTENT_ZH):
++        return True
++    return any(v in text for v in _FC_STALL_DENIAL_ZH) or bool(_FC_STALL_DENIAL_EN.search(text))
++
++
++_FC_STALL_RETRY_PROMPT = (
++    "\n\n[SYSTEM CORRECTION — highest priority]\n"
++    "Your previous reply answered in plain text, but this request requires a real tool call. "
++    "Every tool declared in the system prompt DOES exist in this session. Claiming a tool is "
++    "missing, or computing the result yourself instead of calling it, is an error.\n"
++    "本轮必须真正调用工具：不得口算、不得声称工具不存在。现在只输出一次工具调用，"
++    "格式严格按系统提示的要求，不要任何解释。"
++)
++
++
++def _fc_stall_retry_body(body: Dict[str, Any]) -> Dict[str, Any]:
++    """同请求重发，但把纠错提示拼进 messages。
++
++    实测重发完全相同的请求体，模型会复读同样的拒绝（18 次里 9 次），
++    加一条明确的纠错提示才是把它从纯文本拉回调用的关键。
++    """
++    retry_body = dict(body)
++    retry_body["messages"] = list(retry_body.get("messages") or []) + [
++        {"role": "user", "content": _FC_STALL_RETRY_PROMPT}
++    ]
++    return retry_body
++
++
++def _fc_stall_tool_calls(response_json: Dict[str, Any],
++                         tools: Optional[List[Any]]) -> Optional[List[Dict[str, Any]]]:
++    """重发结果里是否真拿到了可用的调用；拿不到就保留原来那份 200 回答。"""
++    try:
++        choice = response_json["choices"][0]
++    except (KeyError, IndexError, TypeError):
++        return None
++    if not isinstance(choice, dict):
++        return None
++    message = choice.get("message") or {}
++    if message.get("tool_calls"):
++        return message["tool_calls"]
++    text = (message.get("content") or "") + "\n" + (message.get("reasoning_content") or "")
++    parsed = parse_function_calls_xml(text, GLOBAL_TRIGGER_SIGNAL)
++    if parsed and not validate_parsed_tools(parsed, tools or []):
++        return parsed
++    return None
+ 
+ 
+ def _response_is_fc_stall(response_json: Dict[str, Any], tools: Optional[List[Any]]) -> bool:
+@@ -4632,7 +4706,8 @@
+             len(forwarded_text),
+         )
+         try:
+-            _stall_body = dict(body)  # 本函数的请求体叫 body（流式分支作用域）
++            # 本函数的请求体叫 body（流式分支作用域）；和非流式一样拼纠错提示再重发。
++            _stall_body = _fc_stall_retry_body(dict(body))
+             _stall_body["stream"] = False
+             _stall_resp = await _post_upstream_with_retry(
+                 url, _stall_body, headers, app_config.server.timeout

@@ -14,11 +14,14 @@ def grab_def(name):
     return m.group(0) if m else None
 
 def grab_const(name):
-    m = _re.search(rf"^{name} = .*$", src, _re.M)
+    # 支持多行常量定义（如 re.compile(...) 跨行）
+    m = _re.search(rf"^{name} = [\s\S]*?(?=\n[A-Za-z_])", src, _re.M)
     return m.group(0) if m else None
 
 # 常量
-for c in ['_DSML_BAR', '_DSML_TOKEN', '_DSML_END_RE']:
+for c in ['_DSML_BAR', '_DSML_TOKEN', '_DSML_END_RE', '_DSML_START_RE',
+          '_SPARK_TOOL_CALL_MARK', '_SPARK_CALL_RE', '_SPARK_ARG_RE',
+          '_ANT_CALL_RE', '_ANT_PARAM_RE', '_BARE_FC_MARK', '_JSON_TOOLCALL_PREFIX']:
     code = grab_const(c)
     if code:
         exec(code, ns)
@@ -26,9 +29,13 @@ for c in ['_DSML_BAR', '_DSML_TOKEN', '_DSML_END_RE']:
         exec('_DSML_END_RE = re.compile("")', ns)
 
 # 函数
-for fn in ['remove_think_blocks', '_detect_dsml_start', '_has_dsml_end',
+for fn in ['remove_think_blocks', '_detect_dsml_start', '_detect_spark_start',
+           '_detect_json_toolcall_start', '_detect_bare_fc_start',
+           '_has_dsml_end', '_has_dsml_start', '_has_spark_tool_call',
            '_extract_dsml_json_object', '_coerce_dsml_value',
-           '_convert_dsml_to_function_calls', 'parse_function_calls_xml']:
+           '_convert_dsml_to_function_calls', '_convert_spark_to_function_calls',
+           '_convert_antml_to_function_calls', '_has_antml_tool_call',
+           '_find_json_tool_calls', 'parse_function_calls_xml']:
     code = grab_def(fn)
     assert code, "MISSING " + fn
     exec(code, ns)

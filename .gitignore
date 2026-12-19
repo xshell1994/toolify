@@ -6,3 +6,9 @@ __pycache__/
 *.gz
 *.bak
 .env
+*.bak-*
+*.bak.*
+config.yaml
+replay*.jsonl
+baseline-*.txt
+patches/*.py

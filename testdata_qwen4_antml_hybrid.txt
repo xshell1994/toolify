@@ -1,0 +1,9 @@
+<tool_call>
+<function=bash>
+<parameter=description>
+Verify expanded state restores native layout after final fix
+</parameter>
+<parameter=command>
+cd /tmp && timeout 120 opencli browser dshv eval "(()=>{const t=document.querySelector('[data-sidebar-panel-area-toggle]');if(t&&t.getAttribute('aria-expanded')==='false')t.click();return 'to-expanded';})()" >/dev/null 2>&1; sleep 1; timeout 120 opencli browser dshv eval "(()=>{const sp=document.querySelector('[data-sidebar-scrollport]');const nav=sp.querySelector(':scope > nav');const region=sp.querySelector(':scope > div');const root=region.querySelector('[class*=_root]');const la=region.querySelector('[class*=listArea]');const t=document.querySelector('[data-sidebar-panel-area-toggle]');return JSON.stringify({state:document.documentElement.hasAttribute('data-dsh-panel-area-collapsed')?'collapsed':'expanded',toggleAria:t?t.getAttribute('aria-expanded'):null,stored:localStorage.getItem('dsh.sidebar-panel-collapse.collapsed'),navDisplay:getComputedStyle(nav).display,navH:Math.round(nav.getBoundingClientRect().height),rows:getComputedStyle(sp).gridTemplateRows,rootCssH:getComputedStyle(root).height,rootMaxH:getComputedStyle(root).maxHeight,listOverflowY:getComputedStyle(la).overflowY,listClientH:la.clientHeight,listScrollH:la.scrollHeight,spClientH:sp.clientHeight,spScrollH:sp.scrollHeight});})()" > /tmp/verify_exp_final 2>&1; python3 -c "import re;s=open('/tmp/verify_exp_final').read();m=re.search(r'\{.*\}',s);print(m.group(0) if m else s[-800:])"
+</parameter>
+</function_call>

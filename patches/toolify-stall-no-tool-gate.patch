@@ -1,0 +1,45 @@
+--- main.py.bak-before-stall-no-tool-gate-20261127-111907	2026-11-27 10:38:54.751300995 +0800
++++ main.py	2026-11-27 11:19:54.203338088 +0800
+@@ -4112,6 +4112,28 @@
+ )
+ 
+ 
++# 2026-11-27 排除闸：「明确决定不用工具」≠「环境里没有工具」。
++# 前者是正常回答。实测误触发的原文都是模型自己先否定了工具必要性再作答
++# （t01「不需要调用 search_products」、t04「不需要查天气或搜商品」），
++# 宽判定曾把这类文本当成停摆，实测 3 次误触发。环境缺失式（s19「kb_search
++# 并不是我当前可调用的工具」）不含否定必要性用语，不会被这道闸放过。
++# 「环境里没有」式证据：否定的是能力，不是必要性，排除闸不能把它当「决定不用」放过。
++_FC_STALL_ENV_MISSING_RE = re.compile(
++    r"(?:并不是|并非|不是|并没有)[^。！\n]{0,12}?可(?:调用|用)的?工具"
++    r"|(?:当前|这里|环境|会话)[^。！\n]{0,8}?(?:没有|无)(?:任何)?可?用?的?工具",
++    re.I,
++)
++_FC_STALL_NO_TOOL_RE = re.compile(
++    r"(?:不需要|无需|不必|不用|用不着|没必要)(?:再)?\s*(?:查|搜|调用|使用|借助|获取|请求)"
++    r"|(?:不需要|无需|不必)[^。！\n]{0,20}?(?:工具|tool)"
++    r"|\b(?:do\s+not|don'?t|does\s+not|did\s+not)\s+need\s+to\s+"
++    r"(?:call|use|invoke|search|query|fetch)\b"
++    r"|\bno\s+need\s+to\s+(?:call|use|invoke|search|query|fetch)\b"
++    r"|\b(?:tools?|calls?)\s+(?:is|are)\s+not\s+(?:required|needed)\b",
++    re.I,
++)
++
++
+ def _is_fc_stall_text_wide(text: str, tool_names: List[str]) -> bool:
+     """spark 这类上游的宽判定：意图词或否认词 + 工具名独立成词即算停摆。"""
+     if not text:
+@@ -4121,6 +4143,13 @@
+         return False
+     if _FC_STALL_DONE_RE.search(text):
+         return False
++    # 明确决定不用工具：正常回答，不是停摆。若同一段文本同时给了环境缺失证据
++    # （denial 词），仍按停摆处理，不让这道闸把 s19 那种拒绝式救回场景也放过。
++    if _FC_STALL_NO_TOOL_RE.search(text) and not (
++            any(v in text for v in _FC_STALL_DENIAL_ZH)
++            or bool(_FC_STALL_DENIAL_EN.search(text))
++            or bool(_FC_STALL_ENV_MISSING_RE.search(text))):
++        return False
+     if "function_calls" in text.lower():
+         return True
+     if not _tool_name_mentioned(text, tool_names):
